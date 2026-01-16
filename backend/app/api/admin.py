@@ -1,5 +1,7 @@
 """Admin API endpoints for stats, health, and configuration."""
 
+import asyncio
+
 import chromadb
 
 from fastapi import APIRouter
@@ -21,57 +23,61 @@ async def get_stats() -> StatsResponse:
 
     Returns document counts, index sizes, and configuration info.
     """
-    vector_store = get_vector_store()
-    bm25_index = get_bm25_index()
-    index_service = get_index_service()
-    embedding_engine = get_embedding_engine()
+    def compute_stats():
+        vector_store = get_vector_store()
+        bm25_index = get_bm25_index()
+        index_service = get_index_service()
+        embedding_engine = get_embedding_engine()
 
-    vector_stats = vector_store.get_stats()
-    index_stats = index_service.get_stats()
+        vector_stats = vector_store.get_stats()
+        index_stats = index_service.get_stats()
 
-    # Calculate index size (approximate)
-    import os
-    from pathlib import Path
+        # Calculate index size (approximate)
+        import os
+        from pathlib import Path
 
-    chroma_path = Path(settings.chroma_dir)
-    index_size_bytes = sum(
-        f.stat().st_size for f in chroma_path.rglob("*") if f.is_file()
-    ) if chroma_path.exists() else 0
+        chroma_path = Path(settings.chroma_dir)
+        index_size_bytes = sum(
+            f.stat().st_size for f in chroma_path.rglob("*") if f.is_file()
+        ) if chroma_path.exists() else 0
 
-    bm25_path = Path(settings.bm25_index_path)
-    if bm25_path.exists():
-        index_size_bytes += bm25_path.stat().st_size
+        bm25_path = Path(settings.bm25_index_path)
+        if bm25_path.exists():
+            index_size_bytes += bm25_path.stat().st_size
 
-    # Get file type and language distribution
-    results = vector_store.get(limit=100000)
-    file_types: dict[str, int] = {}
-    languages: dict[str, int] = {}
+        # Get file type and language distribution
+        results = vector_store.get(limit=100000)
+        file_types: dict[str, int] = {}
+        languages: dict[str, int] = {}
 
-    seen_docs = set()
-    for i, chunk_id in enumerate(results["ids"]):
-        metadata = results["metadatas"][i] if results["metadatas"] else {}
-        doc_id = metadata.get("document_id", "")
+        seen_docs = set()
+        for i, chunk_id in enumerate(results["ids"]):
+            metadata = results["metadatas"][i] if results["metadatas"] else {}
+            doc_id = metadata.get("document_id", "")
 
-        if doc_id not in seen_docs:
-            seen_docs.add(doc_id)
+            if doc_id not in seen_docs:
+                seen_docs.add(doc_id)
 
-            file_type = metadata.get("file_type", "unknown")
-            file_types[file_type] = file_types.get(file_type, 0) + 1
+                file_type = metadata.get("file_type", "unknown")
+                file_types[file_type] = file_types.get(file_type, 0) + 1
 
-            language = metadata.get("language", "unknown")
-            if language:
-                languages[language] = languages.get(language, 0) + 1
+                language = metadata.get("language", "unknown")
+                if language:
+                    languages[language] = languages.get(language, 0) + 1
 
-    return StatsResponse(
-        total_documents=len(seen_docs),
-        total_chunks=vector_stats["total_chunks"],
-        index_size_mb=round(index_size_bytes / (1024 * 1024), 2),
-        file_types=file_types,
-        languages=languages,
-        last_indexed=None,  # TODO: track this
-        embedding_model=embedding_engine.model_name,
-        chroma_version=chromadb.__version__,
-    )
+        return StatsResponse(
+            total_documents=len(seen_docs),
+            total_chunks=vector_stats["total_chunks"],
+            index_size_mb=round(index_size_bytes / (1024 * 1024), 2),
+            file_types=file_types,
+            languages=languages,
+            last_indexed=None,  # TODO: track this
+            embedding_model=embedding_engine.model_name,
+            chroma_version=chromadb.__version__,
+        )
+
+    # Run stats computation in background thread to avoid blocking
+    return await asyncio.to_thread(compute_stats)
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -81,49 +87,53 @@ async def health_check() -> HealthResponse:
 
     Returns status of each component.
     """
-    components = {}
-    overall_status = "healthy"
+    def check_health():
+        components = {}
+        overall_status = "healthy"
 
-    # Check vector store
-    try:
-        vector_store = get_vector_store()
-        vector_store.count()
-        components["database"] = "ok"
-    except Exception as e:
-        components["database"] = f"error: {str(e)[:50]}"
-        overall_status = "degraded"
+        # Check vector store
+        try:
+            vector_store = get_vector_store()
+            vector_store.count()
+            components["database"] = "ok"
+        except Exception as e:
+            components["database"] = f"error: {str(e)[:50]}"
+            overall_status = "degraded"
 
-    # Check embedding model
-    try:
-        engine = get_embedding_engine()
-        # Quick test
-        engine.embed_query("test")
-        components["embedding_model"] = "ok"
-    except Exception as e:
-        components["embedding_model"] = f"error: {str(e)[:50]}"
-        overall_status = "degraded"
+        # Check embedding model
+        try:
+            engine = get_embedding_engine()
+            # Quick test
+            engine.embed_query("test")
+            components["embedding_model"] = "ok"
+        except Exception as e:
+            components["embedding_model"] = f"error: {str(e)[:50]}"
+            overall_status = "degraded"
 
-    # Check BM25 index
-    try:
-        bm25 = get_bm25_index()
-        bm25.count()
-        components["bm25_index"] = "ok"
-    except Exception as e:
-        components["bm25_index"] = f"error: {str(e)[:50]}"
-        overall_status = "degraded"
+        # Check BM25 index
+        try:
+            bm25 = get_bm25_index()
+            bm25.count()
+            components["bm25_index"] = "ok"
+        except Exception as e:
+            components["bm25_index"] = f"error: {str(e)[:50]}"
+            overall_status = "degraded"
 
-    # Check file system
-    try:
-        settings.ensure_directories()
-        components["file_system"] = "ok"
-    except Exception as e:
-        components["file_system"] = f"error: {str(e)[:50]}"
-        overall_status = "unhealthy"
+        # Check file system
+        try:
+            settings.ensure_directories()
+            components["file_system"] = "ok"
+        except Exception as e:
+            components["file_system"] = f"error: {str(e)[:50]}"
+            overall_status = "unhealthy"
 
-    return HealthResponse(
-        status=overall_status,
-        components=components,
-    )
+        return HealthResponse(
+            status=overall_status,
+            components=components,
+        )
+
+    # Run health checks in background thread
+    return await asyncio.to_thread(check_health)
 
 
 @router.post("/config")

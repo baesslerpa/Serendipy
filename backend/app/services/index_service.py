@@ -274,9 +274,9 @@ class IndexService:
         paths: list[str],
         recursive: bool = True,
         force: bool = False,
-    ) -> str:
+    ) -> tuple[str, list[Path]]:
         """
-        Start an indexing job.
+        Create an indexing job and prepare files.
 
         Args:
             paths: Paths to index
@@ -284,7 +284,7 @@ class IndexService:
             force: Force re-indexing
 
         Returns:
-            Job ID
+            Tuple of (job_id, files_to_index)
         """
         job_id = str(uuid.uuid4())
 
@@ -303,23 +303,42 @@ class IndexService:
             started_at=datetime.now(),
         )
 
-        # Index files (in real app, this would be async)
-        def update_progress(processed: int, total: int, current_file: str):
-            self._jobs[job_id].progress.processed = processed
-            self._jobs[job_id].progress.current_file = current_file
+        return job_id, files
 
+    def execute_index_job(
+        self,
+        job_id: str,
+        files: list[Path],
+        force: bool = False,
+    ) -> None:
+        """
+        Execute the indexing job (blocking operation).
+
+        This method is designed to be run in a background thread.
+
+        Args:
+            job_id: Job ID to update
+            files: Files to index
+            force: Force re-indexing
+        """
+        # Update progress callback
+        def update_progress(processed: int, total: int, current_file: str):
+            if job_id in self._jobs:
+                self._jobs[job_id].progress.processed = processed
+                self._jobs[job_id].progress.current_file = current_file
+
+        # Index files
         result = self.index_files(files, force=force, progress_callback=update_progress)
 
         # Update job status
-        self._jobs[job_id].status = "completed"
-        self._jobs[job_id].progress.processed = result["processed"]
-        self._jobs[job_id].progress.failed = result["failed"]
-        self._jobs[job_id].errors = [
-            {"file": e["file"], "error": e["error"]} for e in result["errors"]
-        ]
-        self._jobs[job_id].completed_at = datetime.now()
-
-        return job_id
+        if job_id in self._jobs:
+            self._jobs[job_id].status = "completed"
+            self._jobs[job_id].progress.processed = result["processed"]
+            self._jobs[job_id].progress.failed = result["failed"]
+            self._jobs[job_id].errors = [
+                {"file": e["file"], "error": e["error"]} for e in result["errors"]
+            ]
+            self._jobs[job_id].completed_at = datetime.now()
 
     def get_job_status(self, job_id: str) -> IndexStatus | None:
         """Get status of an indexing job."""
